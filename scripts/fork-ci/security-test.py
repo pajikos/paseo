@@ -95,5 +95,41 @@ class SecurityTests(unittest.TestCase):
                     scanner.npm_audit(directory, directory, "test", [], [])
 
 
+    def test_npm_waiver_covers_only_dated_development_tar_7_findings(self):
+        meta = dict.fromkeys(scanner.LEVELS, 0)
+        meta.update(moderate=1, high=2, total=3)
+        tar_advisory = {"url": "https://github.com/advisories/GHSA-abcd-efgh-ijkl", "severity": "high"}
+        data = {"auditReportVersion": 2, "metadata": {"vulnerabilities": meta}, "vulnerabilities": {
+            "tar": {"severity": "high", "nodes": ["node_modules/tar"], "via": [tar_advisory]},
+            "diff": {"severity": "moderate", "nodes": ["node_modules/diff"], "via": [
+                {"url": "https://github.com/advisories/GHSA-mnop-qrst-uvwx", "severity": "moderate"}]},
+            "eas-cli": {"severity": "high", "nodes": ["node_modules/eas-cli"], "via": ["diff", "tar"]}}}
+        lock = fixture()
+        for name, version in [("tar", "7.5.24"), ("diff", "7.0.0"), ("eas-cli", "27.11.0")]:
+            lock["packages"]["node_modules/" + name] = {"version": version, "dev": True}
+
+        def audit(lock, today="2026-12-03"):
+            with tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                (directory / "package-lock.json").write_text(json.dumps(lock))
+                proc = subprocess.CompletedProcess(["npm"], 1, json.dumps(data).encode(), b"")
+                lines = []
+                with patch.object(scanner.subprocess, "run", return_value=proc):
+                    return scanner.npm_audit(directory, directory, "test", [], lines, today), lines
+
+        blocked, lines = audit(lock)
+        self.assertFalse(blocked)
+        self.assertIn("Waived until 2027-01-15, development dependencies only: tar@7.5.24.", str(lines))
+        self.assertIn("High or critical after waivers: none", str(lines))
+        self.assertTrue(audit(lock, today="2027-01-16")[0])
+        for field, value in [("dev", False), ("version", "8.0.0")]:
+            with self.subTest(field=field):
+                changed = copy.deepcopy(lock)
+                changed["packages"]["node_modules/tar"][field] = value
+                blocked, lines = audit(changed)
+                self.assertTrue(blocked)
+                self.assertNotIn("Waived", str(lines))
+
+
 if __name__ == "__main__":
     unittest.main()

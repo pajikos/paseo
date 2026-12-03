@@ -1,6 +1,7 @@
 """Audit a committed npm v3 lockfile. Never install packages or run their scripts."""
 import base64
 from collections import Counter
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +19,14 @@ SPEC = r"(?:[0-9v~^<>*=xX][0-9a-zA-Z .~^<>=*|+-]*|[a-zA-Z][a-zA-Z0-9._-]*)"
 DEP_FIELDS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 LEVELS = ("critical", "high", "moderate", "low", "info")
 OSV = "https://api.osv.dev/v1/querybatch"
+# A waiver lifts an npm audit finding from the gate while every affected lockfile entry is a
+# development dependency, until its review date. Waived findings stay in the summary.
+WAIVERS = (
+    {"package": "tar", "versions": r"7\.[0-9]+\.[0-9]+", "until": "2027-01-15",
+     "reason": "No tar 7 release fixes these advisories and tar 8 has a new API. electron-builder, "
+               "node-gyp, eas-cli and @mapbox/node-pre-gyp still require tar 7; the fork build "
+               "unpacks no untrusted archive with them."},
+)
 
 
 def require(condition, message):
@@ -115,7 +124,28 @@ def prepare(archive, directory):
     return inventory, hashlib.sha256(raw).hexdigest()
 
 
-def npm_audit(directory, reports, scope, args, lines):
+def effective_levels(findings, waived):
+    """Severity of each finding without the waived ones: npm derives a dependent's severity
+    from the findings it reaches, so a finding reached only through a waiver drops too."""
+    rank = {level: index for index, level in enumerate(LEVELS)}
+    levels = {}
+    for name, finding in findings.items():
+        own = [item.get("severity", finding["severity"]) for item in finding["via"] if isinstance(item, dict)]
+        require(all(level in rank for level in own), "invalid npm advisory severity")
+        levels[name] = None if name in waived else min(own, key=rank.get, default=None)
+    changed = True
+    while changed:
+        changed = False
+        for name, finding in findings.items():
+            for item in finding["via"]:
+                level = levels.get(item) if isinstance(item, str) and name not in waived else None
+                if level and (levels[name] is None or rank[level] < rank[levels[name]]):
+                    levels[name] = level
+                    changed = True
+    return levels
+
+
+def npm_audit(directory, reports, scope, args, lines, today=None):
     command = ["npm", "audit", "--package-lock-only", "--ignore-scripts", "--json", "--audit-level=high",
                "--registry=https://registry.npmjs.org/", *args]
     proc = subprocess.run(command, cwd=directory, capture_output=True, timeout=480)
@@ -128,16 +158,24 @@ def npm_audit(directory, reports, scope, args, lines):
     packages = json.loads((directory / "package-lock.json").read_bytes())["packages"]
     counts = Counter()
     details = []
+    waived = {}
+    today = today or datetime.now(timezone.utc).date().isoformat()
     for package, finding in findings.items():
         level = finding["severity"]
         require(re.fullmatch(NAME, package) and level in LEVELS, "invalid npm finding")
         versions = set()
+        dev_only = True
         for node in finding["nodes"]:
             entry = packages[node]
             if entry.get("link"):
                 entry = packages[entry["resolved"]]
             versions.add(entry["version"])
+            dev_only &= entry.get("dev") is True
         require(versions, "npm finding missing affected lockfile nodes")
+        for waiver in WAIVERS:
+            if (package == waiver["package"] and dev_only and today <= waiver["until"]
+                    and all(re.fullmatch(waiver["versions"], version) for version in versions)):
+                waived[package] = (waiver, sorted(versions))
         counts[level] += 1
         via = set()
         for item in finding["via"]:
@@ -151,12 +189,19 @@ def npm_audit(directory, reports, scope, args, lines):
     meta = report["metadata"]["vulnerabilities"]
     require(all(counts[s] == meta[s] for s in LEVELS) and len(findings) == meta["total"],
             "inconsistent npm advisory counts")
-    blocked = bool(counts["high"] + counts["critical"])
-    require(proc.returncode == int(blocked), "npm audit process did not complete successfully")
+    reported = bool(counts["high"] + counts["critical"])
+    require(proc.returncode == int(reported), "npm audit process did not complete successfully")
     lines.append("  " + ", ".join(f"{s} {counts[s]}" for s in LEVELS))
     for severity, package, via in sorted(details):
         lines.append(f"  {LEVELS[severity]} {package}" + (f" via {via}" if via else ""))
-    return blocked
+    for package, (waiver, versions) in sorted(waived.items()):
+        lines.append(f"  Waived until {waiver['until']}, development dependencies only: "
+                     f"{package}@{', '.join(versions)}. {waiver['reason']}")
+    levels = effective_levels(findings, waived)
+    blocking = sorted(name for name, level in levels.items() if level in ("critical", "high"))
+    if waived:
+        lines.append("  High or critical after waivers: " + (", ".join(blocking) or "none"))
+    return bool(blocking)
 
 
 def desktop_findings(directory, reports, lines):
@@ -231,7 +276,8 @@ def malware_scan(inventory, result, query=query_osv):
 
 def main(commit, reports, inputs):
     lines = ["Npm dependency security scan", f"Commit {commit}",
-             "Gate: high/critical npm advisories anywhere in the lock, or any OSV MAL match.",
+             "Gate: high/critical npm advisories anywhere in the lock that no dated waiver covers, "
+             "or any OSV MAL match.",
              "Severity counts represent affected package names."]
     errors = {}
 
