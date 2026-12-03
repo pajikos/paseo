@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/app",
-  "version": "0.16.2",
+  "version": "0.18.2",
   "private": true,
   "main": "index.ts",
   "scripts": {
@@ -40,7 +40,7 @@
     "dev:ios": "npm --prefix ../.. run build:client && cross-env APP_VARIANT=development expo run:ios",
     "build:apk": "npm --prefix ../.. run build:apk",
     "build:apk:arm64": "npm --prefix ../.. run build:apk:arm64",
-    "test:android": "expo prebuild --platform android --no-install && cd android && ./gradlew :paseo-native-trace:testReleaseUnitTest :paseo-hardware-keyboard:testReleaseUnitTest :react-native-enriched-markdown:testReleaseUnitTest --tests '*InlineCodeFormattingTest' --no-daemon --max-workers=2 -Dorg.gradle.parallel=false"
+    "test:android": "expo prebuild --platform android --no-install && cd android && ./gradlew :paseo-native-trace:testReleaseUnitTest :paseo-hardware-keyboard:testReleaseUnitTest :react-native-enriched-markdown:testReleaseUnitTest --tests '*InlineCodeFormattingTest' --tests '*ListRenderingTest' --tests '*TaskListInteractionTest' --tests '*ListBlockquoteMeasurementTest' --tests '*BlockquoteCopyTest' --tests '*CodeBlockCopyButtonConstructionTest' --tests '*LongPressSelectionInterceptTest' --no-daemon --max-workers=2 -Dorg.gradle.parallel=false"
   },
   "dependencies": {
     "@codemirror/commands": "6.10.4",
@@ -51,6 +51,7 @@
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
+    "@expo/metro-runtime": "57.0.19",
     "@floating-ui/react-native": "^0.10.7",
     "@getpaseo/client": "*",
     "@getpaseo/expo-two-way-audio": "*",
@@ -81,6 +82,7 @@
     "@xterm/addon-webgl": "0.20.0-beta.329",
     "@xterm/xterm": "6.1.0-beta.336",
     "buffer": "^6.0.3",
+    "diff": "8.0.3",
     "expo": "~57.0.30",
     "expo-asset": "~57.0.20",
     "expo-audio": "~57.0.5",
@@ -109,7 +111,7 @@
     "htmlparser2": "^12.0.0",
     "i18next": "^26.3.0",
     "lucide-react-native": "^1.50.0",
-    "markdown-it": "^10.0.0",
+    "markdown-it": "^14.3.3",
     "mdast-util-from-markdown": "2.0.3",
     "mdast-util-gfm-table": "^2.0.0",
     "mermaid": "^11.16.0",
@@ -124,7 +126,7 @@
     "react-native": "0.86.3",
     "react-native-draggable-flatlist": "^4.0.3",
     "react-native-edge-to-edge": "^1.7.0",
-    "react-native-enriched-markdown": "1.2.0-nightly-20261014-766fc0e67",
+    "react-native-enriched-markdown": "*",
     "react-native-gesture-handler": "~2.32.0",
     "react-native-keyboard-controller": "1.21.12",
     "react-native-nitro-modules": "0.35.5",
@@ -154,13 +156,13 @@
     "@types/react": "~19.2.0",
     "@types/turndown": "^5.0.6",
     "@types/ws": "^8.18.1",
-    "@vitest/browser": "^4.1.7",
-    "@vitest/browser-playwright": "^4.1.7",
+    "@vitest/browser": "4.1.12",
+    "@vitest/browser-playwright": "4.1.12",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/headless": "6.1.0-beta.334",
     "babel-preset-expo": "~57.0.16",
     "dotenv": "^17.2.3",
-    "eas-cli": "^16.24.1",
+    "eas-cli": "^27.10.0",
     "esbuild": "0.28.1",
     "eslint": "^9.25.0",
     "eslint-config-expo": "~57.0.2",
@@ -171,8 +173,8 @@
     "playwright": "^1.56.1",
     "serve-sim": "^0.1.40",
     "typescript": "~5.9.2",
-    "vitest": "^4.1.6",
-    "wrangler": "^4.105.0",
+    "vitest": "4.1.12",
+    "wrangler": "4.164.0",
     "ws": "^8.20.0"
   },
   "enriched-markdown": {

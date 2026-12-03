@@ -1,23 +1,76 @@
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { UUID } from "builder-util-runtime";
 import { describe, expect, it, vi } from "vitest";
 
-const { autoUpdaterMock } = vi.hoisted(() => ({
-  autoUpdaterMock: {
-    checkForUpdates: vi.fn(),
-    downloadUpdate: vi.fn(),
-    on: vi.fn(),
-    quitAndInstall: vi.fn(),
-  },
-}));
+const { autoUpdaterMock, getAllWindowsMock, desktopSettingsMock } = vi.hoisted(() => {
+  const handlers = new Map<string, Set<(value: unknown) => void>>();
+  return {
+    getAllWindowsMock: vi.fn<() => unknown[]>(() => []),
+    desktopSettingsMock: {
+      mode: "automatic" as "automatic" | "notify" | "off",
+      error: null as Error | null,
+    },
+    autoUpdaterMock: {
+      handlers: {
+        get: (event: string) => (value: unknown) => {
+          for (const listener of handlers.get(event) ?? []) {
+            listener(value);
+          }
+        },
+      },
+      logger: {
+        debug: vi.fn(),
+        error: vi.fn((message: unknown) => console.error(message)),
+        info: vi.fn(),
+        warn: vi.fn(),
+      },
+      checkForUpdates: vi.fn(),
+      downloadUpdate: vi.fn(),
+      on: vi.fn((event: string, handler: (value: unknown) => void) => {
+        let set = handlers.get(event);
+        if (!set) {
+          set = new Set();
+          handlers.set(event, set);
+        }
+        set.add(handler);
+      }),
+      removeListener: vi.fn((event: string, handler: (value: unknown) => void) => {
+        handlers.get(event)?.delete(handler);
+      }),
+      quitAndInstall: vi.fn(),
+    },
+  };
+});
 
 vi.mock("electron", () => ({
   app: {
+    // No userData path: update pacing has no state file here, so it paces nothing.
     getPath: vi.fn(),
     isPackaged: true,
   },
+  autoUpdater: undefined,
+  BrowserWindow: {
+    getAllWindows: getAllWindowsMock,
+  },
+}));
+
+vi.mock("../settings/desktop-settings-electron.js", () => ({
+  getDesktopSettingsStore: () => ({
+    get: async () => {
+      if (desktopSettingsMock.error) {
+        throw desktopSettingsMock.error;
+      }
+      return {
+        releaseChannel: "stable",
+        updates: { mode: desktopSettingsMock.mode },
+        notifications: { playSound: true },
+        daemon: { manageBuiltInDaemon: true, keepRunningAfterQuit: true },
+      };
+    },
+  }),
 }));
 
 vi.mock("electron-updater", () => ({
@@ -25,36 +78,33 @@ vi.mock("electron-updater", () => ({
 }));
 
 import {
-  bucketFromStagingUserId,
   checkForAppUpdate,
   createAppUpdateLifecycleLogger,
   downloadAndInstallUpdate,
   installAppUpdateOnQuit,
   resolveStagingUserId,
-  rolloutManifestSchema,
-  shouldAdmitToRollout,
+  runElectronQuitAndInstall,
   shouldInstallAppUpdateOnQuit,
+  shouldUseWindowProgressBar,
 } from "./auto-updater";
 
-describe("packaged fork update policy", () => {
+describe("checkForAppUpdate", () => {
+  // This fork installs updates by manual replacement, so a packaged app never checks, downloads or
+  // installs one. The upstream tests for those paths assume a working updater.
   const release = { currentVersion: "1.2.3", releaseChannel: "stable" } as const;
 
-  it.each(["manual", "automatic"] as const)("skips %s checks", async (intent) => {
-    const result = await checkForAppUpdate({ ...release, intent });
-    expect(result).toEqual({
+  it.each(["manual", "automatic"] as const)("skips %s checks in the packaged fork", async (intent) => {
+    await expect(checkForAppUpdate({ ...release, intent })).resolves.toMatchObject({
       hasUpdate: false,
       readyToInstall: false,
       currentVersion: "1.2.3",
       latestVersion: "1.2.3",
-      body: null,
-      date: null,
-      errorMessage: null,
     });
     expect(autoUpdaterMock.on).not.toHaveBeenCalled();
     expect(autoUpdaterMock.checkForUpdates).not.toHaveBeenCalled();
   });
 
-  it("skips manual installation and installation on quit", async () => {
+  it("skips manual installation and installation on quit in the packaged fork", async () => {
     const beforeQuit = vi.fn();
     await expect(downloadAndInstallUpdate(release, beforeQuit)).resolves.toMatchObject({
       installed: false,
@@ -69,9 +119,81 @@ describe("packaged fork update policy", () => {
     expect(autoUpdaterMock.downloadUpdate).not.toHaveBeenCalled();
     expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
   });
-});
 
-describe("update lifecycle logging", () => {
+  it("skips window progress bars on darwin", () => {
+    expect(shouldUseWindowProgressBar("darwin")).toBe(false);
+    expect(shouldUseWindowProgressBar("win32")).toBe(true);
+    expect(shouldUseWindowProgressBar("linux")).toBe(true);
+  });
+
+  it("waits on macOS explicit installs until Squirrel reports an error or signals quit, while returning immediately on quit-time handoff", async () => {
+    const updater = Object.assign(new EventEmitter(), {
+      quitAndInstall: vi.fn(),
+    });
+    const nativeUpdater = new EventEmitter();
+
+    const failedInstall = runElectronQuitAndInstall({
+      platform: "darwin",
+      updater,
+      nativeUpdater,
+      isSilent: false,
+      isForceRunAfter: true,
+    });
+    expect(
+      await Promise.race([failedInstall.then(() => "settled"), Promise.resolve("pending")]),
+    ).toBe("pending");
+
+    nativeUpdater.emit("error", new Error("Code signature invalid"));
+    await expect(failedInstall).resolves.toEqual({
+      started: false,
+      errorMessage: "Code signature invalid",
+    });
+    expect(updater.listenerCount("error")).toBe(0);
+    expect(nativeUpdater.listenerCount("error")).toBe(0);
+    expect(nativeUpdater.listenerCount("before-quit-for-update")).toBe(0);
+
+    const restartInstall = runElectronQuitAndInstall({
+      platform: "darwin",
+      updater,
+      nativeUpdater,
+      isSilent: false,
+      isForceRunAfter: true,
+    });
+    nativeUpdater.emit("before-quit-for-update");
+    await expect(restartInstall).resolves.toEqual({ started: true });
+
+    // Quit-time install (isForceRunAfter: false) returns immediately so
+    // quit-lifecycle owns its separate handoff deadline.
+    await expect(
+      runElectronQuitAndInstall({
+        platform: "darwin",
+        updater,
+        nativeUpdater,
+        isSilent: true,
+        isForceRunAfter: false,
+      }),
+    ).resolves.toEqual({ started: true });
+    expect(nativeUpdater.listenerCount("before-quit-for-update")).toBe(0);
+
+    // Explicit install times out cleanly instead of hanging forever if Squirrel never emits.
+    await expect(
+      runElectronQuitAndInstall({
+        platform: "darwin",
+        updater,
+        nativeUpdater,
+        isSilent: false,
+        isForceRunAfter: true,
+        timeoutMs: 10,
+      }),
+    ).resolves.toEqual({
+      started: false,
+      errorMessage: "Timed out waiting for the update installer to start.",
+    });
+    expect(updater.listenerCount("error")).toBe(0);
+    expect(nativeUpdater.listenerCount("error")).toBe(0);
+    expect(nativeUpdater.listenerCount("before-quit-for-update")).toBe(0);
+  });
+
   it("logs the update handoff with current and selected target versions", () => {
     const info = vi.fn();
     const lifecycleLog = createAppUpdateLifecycleLogger({ info });
@@ -126,156 +248,7 @@ describe("shouldInstallAppUpdateOnQuit", () => {
   });
 });
 
-describe("shouldAdmitToRollout", () => {
-  it("admits beta, missing rollout hours, zero-hour rollout, and missing release date", () => {
-    expect(
-      shouldAdmitToRollout({
-        channel: "beta",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T01:00:00.000Z"),
-        bucket: 0.99,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: undefined,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T01:00:00.000Z"),
-        bucket: 0.99,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 0,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T01:00:00.000Z"),
-        bucket: 0.99,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: undefined,
-        now: Date.parse("2026-04-28T01:00:00.000Z"),
-        bucket: 0.99,
-      }),
-    ).toBe(true);
-  });
-
-  it("blocks future releases and respects the linear threshold mid-rollout", () => {
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T02:00:00.000Z",
-        now: Date.parse("2026-04-28T01:00:00.000Z"),
-        bucket: 0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T12:00:00.000Z"),
-        bucket: 0.49,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T12:00:00.000Z"),
-        bucket: 0.51,
-      }),
-    ).toBe(false);
-  });
-
-  it("blocks the bucket-zero client at exact release time, admits as soon as time advances", () => {
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T00:00:00.000Z"),
-        bucket: 0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-28T00:00:00.001Z"),
-        bucket: 0,
-      }),
-    ).toBe(true);
-  });
-
-  it("admits the highest-bucket client at and past the rollout end", () => {
-    const maxBucket = (0x100000000 - 1) / 0x100000000;
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2026-04-29T00:00:00.000Z"),
-        bucket: maxBucket,
-      }),
-    ).toBe(true);
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "2026-04-28T00:00:00.000Z",
-        now: Date.parse("2027-04-28T00:00:00.000Z"),
-        bucket: maxBucket,
-      }),
-    ).toBe(true);
-  });
-
-  it("admits when releaseDate is unparseable", () => {
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: 24,
-        releaseDate: "not a date",
-        now: Date.parse("2026-04-28T12:00:00.000Z"),
-        bucket: 0.99,
-      }),
-    ).toBe(true);
-  });
-
-  it("treats garbage manifest rollout fields as missing and admits", () => {
-    const parsed = rolloutManifestSchema.parse({
-      rolloutHours: "not a number",
-      releaseDate: 12345,
-    });
-
-    expect(
-      shouldAdmitToRollout({
-        channel: "stable",
-        rolloutHours: parsed.rolloutHours,
-        releaseDate: parsed.releaseDate,
-        now: Date.parse("2026-04-28T12:00:00.000Z"),
-        bucket: 0.99,
-      }),
-    ).toBe(true);
-  });
-
-  it("maps the maximum 32-bit slot to a bucket strictly less than 1", () => {
-    const allOnes = "ffffffff-ffff-ffff-ffff-ffffffffffff";
-    const allZeros = "00000000-0000-0000-0000-000000000000";
-    expect(bucketFromStagingUserId(allOnes)).toBeLessThan(1);
-    expect(bucketFromStagingUserId(allOnes)).toBeGreaterThan(0.999);
-    expect(bucketFromStagingUserId(allZeros)).toBe(0);
-  });
-
+describe("resolveStagingUserId", () => {
   it("creates and then reuses the on-disk staging user id", async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "paseo-updater-id-"));
     const filePath = path.join(tempDir, ".updaterId");

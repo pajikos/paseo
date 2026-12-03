@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/builtin-plugins",
-  "version": "0.16.2",
+  "version": "0.18.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,6 +13,6 @@
   },
   "devDependencies": {
     "@types/node": "^20.9.0",
-    "vitest": "^4.1.6"
+    "vitest": "4.1.12"
   }
 }

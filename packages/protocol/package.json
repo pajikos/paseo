@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/protocol",
-  "version": "0.16.2",
+  "version": "0.18.2",
   "description": "Paseo shared protocol schemas and wire types",
   "license": "Apache-2.0",
   "files": [
@@ -17,6 +17,10 @@
     "./addresses": {
       "types": "./dist/addresses.d.ts",
       "default": "./dist/addresses.js"
+    },
+    "./network-tunnel": {
+      "types": "./dist/network-tunnel/index.d.ts",
+      "default": "./dist/network-tunnel/index.js"
     }
   },
   "publishConfig": {
@@ -43,7 +47,7 @@
     "@types/node": "^20.9.0",
     "@types/semver": "^7.8.0",
     "typescript": "^5.2.2",
-    "vitest": "^4.1.6",
+    "vitest": "4.1.12",
     "zod-aot": "0.20.4"
   }
 }
