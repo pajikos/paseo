@@ -44,6 +44,16 @@ class SecurityTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scanner.public_packages(bad)
 
+    def test_lock_names_a_workspace_after_its_directory_when_npm_omits_the_name(self):
+        lock = fixture()
+        lock["packages"][""]["workspaces"].append("packages/markdown")
+        lock["packages"]["packages/markdown"] = {"version": "1.0.0"}
+        lock["packages"]["node_modules/markdown"] = {"link": True, "resolved": "packages/markdown"}
+        self.assertEqual(scanner.public_packages(lock), [("actual", "1.2.3")])
+        del lock["packages"]["node_modules/markdown"]
+        with self.assertRaises(ValueError):
+            scanner.public_packages(lock)
+
     def test_osv_exact_version_alias_and_paginated_match(self):
         inventory = scanner.public_packages(fixture())
         result = {"packagesChecked": 0, "findings": []}

@@ -38,6 +38,11 @@ def check_overrides(overrides):
             check_spec(value)
 
 
+def local_name(path, item):
+    # npm omits a local package's name when it matches the directory name.
+    return item.get("name", path.rsplit("/", 1)[-1])
+
+
 def public_packages(lock):
     require(lock.get("lockfileVersion") == 3 and "dependencies" not in lock, "expected npm lockfile v3")
     entries = lock["packages"]
@@ -47,7 +52,7 @@ def public_packages(lock):
     names = {}
     for path in workspaces:
         require(re.fullmatch(r"plugins|packages/[a-z0-9][a-z0-9_-]*", path), "invalid local workspace path")
-        names[path] = entries[path]["name"]
+        names[path] = local_name(path, entries[path])
         require(re.fullmatch(NAME, names[path]), "invalid workspace name")
         link = entries.get("node_modules/" + names[path], {})
         require(link.get("link") is True and link["resolved"] == path, "missing workspace link")
@@ -62,7 +67,7 @@ def public_packages(lock):
                 check_spec(spec)
         if path in names or path == "":
             require("resolved" not in item and not item.get("link"), "invalid local workspace entry")
-            require(re.fullmatch(NAME, item["name"]) and re.fullmatch(VERSION, item["version"]),
+            require(re.fullmatch(NAME, local_name(path, item)) and re.fullmatch(VERSION, item["version"]),
                     "invalid local package identity")
             continue
         prefix, *components = path.split("node_modules/")
@@ -99,7 +104,7 @@ def prepare(archive, directory):
     for workspace in ["", *lock["packages"][""]["workspaces"]]:
         dest = directory / workspace / "package.json"
         manifest = json.loads(read_file(str(dest.relative_to(directory))))
-        entry = lock["packages"][workspace]
+        entry = {**lock["packages"][workspace], "name": local_name(workspace, lock["packages"][workspace])}
         fields = ("name", "version", "workspaces", *DEP_FIELDS)
         require(all(manifest.get(k) == entry.get(k) for k in fields), "manifest disagrees with lockfile")
         # Project config, lifecycle hooks and unrelated package fields are unnecessary for audit.
