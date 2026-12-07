@@ -7,7 +7,7 @@ app = Path("Paseo.app").resolve()
 contents = app / "Contents"
 with (contents / "Info.plist").open("rb") as stream:
     info = plistlib.load(stream)
-assert info["CFBundleShortVersionString"] == "0.18.2"
+assert info["CFBundleShortVersionString"] == "0.19.3"
 
 for executable in [
     contents / "MacOS" / info["CFBundleExecutable"],
