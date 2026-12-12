@@ -11,7 +11,7 @@ for (const name of [
   "node_modules/@getpaseo/cli/package.json",
   "node_modules/@getpaseo/server/package.json",
 ]) {
-  assert.equal(JSON.parse(entry(name)).version, "0.19.3", name);
+  assert.equal(JSON.parse(entry(name)).version, "0.21.1", name);
 }
 assert.match(entry("dist/features/auto-updater.js").toString(), /isPackaged:\s*\(\)\s*=>\s*false/);
 assert.ok(!fs.existsSync(path.join(resources, "app-update.yml")));

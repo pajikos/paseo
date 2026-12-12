@@ -2,8 +2,13 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, expectTypeOf, test, vi } from "vitest";
 import { z } from "zod";
 import {
+  DaemonAuthenticationError,
   DaemonClient,
   DaemonConnectionError,
+  DaemonHelloRejectedError,
+  getDaemonAuthFailureReason,
+  getDaemonHelloRejection,
+  normalizeHelloRejection,
   supportsUsageReports,
   type DaemonClientTrace,
   type CreateAgentRequestOptions,
@@ -104,11 +109,18 @@ function createMockTransport() {
   return {
     transport,
     sent,
-    triggerOpen: (options?: { preserveSent?: boolean; features?: Record<string, boolean> }) => {
+    triggerOpen: (options?: {
+      preserveSent?: boolean;
+      features?: Record<string, boolean>;
+      skipServerInfo?: boolean;
+    }) => {
       onOpen();
       if (!options?.preserveSent) {
         // Ignore HELLO handshake payloads in assertions.
         sent.length = 0;
+      }
+      if (options?.skipServerInfo) {
+        return;
       }
       onMessage(
         JSON.stringify({
@@ -1030,6 +1042,175 @@ test("stops reconnecting after a password rejection on an established connection
   socket.triggerClose({ code: 4003, reason: "Incorrect password" });
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect(client.authFailureReason).toBe("incorrect_password");
+  expect(client.helloRejection).toEqual({
+    reason: "incorrect_password",
+    accepts: [],
+  });
+  expect(attempts).toBe(1);
+});
+
+test("normalizeHelloRejection sanitizes, bounds, deduplicates, and clears legacy incompatible_protocol accepts", () => {
+  const sanitized = normalizeHelloRejection({
+    reason: `  ${"r".repeat(80)}  `,
+    accepts: [
+      " password ",
+      "password",
+      "",
+      "   ",
+      "invite",
+      ...Array.from({ length: 20 }, (_, i) => `kind_${i}_${"x".repeat(70)}`),
+    ],
+    message:
+      "Line 1\n\t\u001b[31mVisit https://evil.test\u001b[0m \u202E\u200B\u061C\uFEFF\u0007  now",
+  });
+
+  expect([...sanitized.reason]).toHaveLength(64);
+  expect(sanitized.accepts).toHaveLength(16);
+  expect(sanitized.accepts[0]).toBe("password");
+  expect(sanitized.accepts[1]).toBe("invite");
+  expect([...sanitized.accepts[2]]).toHaveLength(64);
+  expect(sanitized.message).toBe("Line 1 Visit https://evil.test now");
+
+  const truncated = normalizeHelloRejection({
+    reason: "maintenance",
+    accepts: [],
+    message: "🚀".repeat(250),
+  });
+  expect(truncated.message).toBeDefined();
+  expect([...truncated.message!]).toHaveLength(200);
+  expect(truncated.message!.endsWith("…")).toBe(true);
+
+  const blankMessage = normalizeHelloRejection({
+    reason: "maintenance",
+    message: "  \u202E\u200B\n\r\t  ",
+  });
+  expect(blankMessage.message).toBeUndefined();
+
+  const legacyIncompatible = normalizeHelloRejection({
+    reason: "incompatible_protocol",
+    accepts: ["password"],
+    message: "ignored or kept",
+  });
+  expect(legacyIncompatible.accepts).toEqual([]);
+});
+
+test("stops reconnecting and rejects connect() on incompatible_protocol even with legacy accepts", async () => {
+  const socket = createMockTransport();
+  let attempts = 0;
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_incompatible_protocol_test",
+    reconnect: { enabled: true, baseDelayMs: 1, maxDelayMs: 1 },
+    transportFactory: () => {
+      attempts += 1;
+      return socket.transport;
+    },
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  socket.triggerOpen({ skipServerInfo: true });
+  socket.triggerMessage(
+    JSON.stringify({
+      type: "hello.rejected",
+      reason: "incompatible_protocol",
+      accepts: ["password"],
+    }),
+  );
+  socket.triggerClose({ code: 4003, reason: "Incompatible protocol version" });
+
+  const error = await connectPromise.catch((caught: unknown) => caught);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  expect(error).toBeInstanceOf(DaemonHelloRejectedError);
+  expect(error).not.toBeInstanceOf(DaemonAuthenticationError);
+  expect(getDaemonAuthFailureReason(error)).toBeNull();
+  expect(getDaemonHelloRejection(error)).toEqual({
+    reason: "incompatible_protocol",
+    accepts: [],
+  });
+  expect(client.authFailureReason).toBeNull();
+  expect(client.helloRejection).toEqual({
+    reason: "incompatible_protocol",
+    accepts: [],
+  });
+  expect(attempts).toBe(1);
+});
+
+test("stops reconnecting and surfaces sanitized rejection for unknown future reasons", async () => {
+  const socket = createMockTransport();
+  let attempts = 0;
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_future_reason_test",
+    reconnect: { enabled: true, baseDelayMs: 1, maxDelayMs: 1 },
+    transportFactory: () => {
+      attempts += 1;
+      return socket.transport;
+    },
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  socket.triggerOpen({ skipServerInfo: true });
+  socket.triggerMessage(
+    JSON.stringify({
+      type: "hello.rejected",
+      reason: "pairing_required",
+      accepts: ["invite"],
+      message: "Re-pair\nvia QR \u202E",
+    }),
+  );
+  socket.triggerClose({ code: 4401, reason: "Pairing required" });
+
+  const error = await connectPromise.catch((caught: unknown) => caught);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  expect(error).toBeInstanceOf(DaemonHelloRejectedError);
+  expect(getDaemonHelloRejection(error)).toEqual({
+    reason: "pairing_required",
+    accepts: ["invite"],
+    message: "Re-pair via QR",
+  });
+  expect(client.helloRejection).toEqual({
+    reason: "pairing_required",
+    accepts: ["invite"],
+    message: "Re-pair via QR",
+  });
+  expect(client.authFailureReason).toBeNull();
+  expect(attempts).toBe(1);
+});
+
+test("synthesizes helloRejection from legacy incompatible protocol close frame and halts reconnect", async () => {
+  const socket = createMockTransport();
+  let attempts = 0;
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_legacy_close_incompatible",
+    reconnect: { enabled: true, baseDelayMs: 1, maxDelayMs: 1 },
+    transportFactory: () => {
+      attempts += 1;
+      return socket.transport;
+    },
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  socket.triggerOpen({ skipServerInfo: true });
+  socket.triggerClose({ code: 4003, reason: "Incompatible protocol version" });
+
+  const error = await connectPromise.catch((caught: unknown) => caught);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  expect(error).toBeInstanceOf(DaemonHelloRejectedError);
+  expect(getDaemonHelloRejection(error)).toEqual({
+    reason: "incompatible_protocol",
+    accepts: [],
+  });
+  expect(client.helloRejection).toEqual({
+    reason: "incompatible_protocol",
+    accepts: [],
+  });
   expect(attempts).toBe(1);
 });
 
@@ -1105,6 +1286,190 @@ test("uses the saved host password when the desktop bridge has no credential for
   });
 });
 
+test("falls back to password when localCredential is rejected with hello.rejected or 4401", async () => {
+  const attempt1 = createMockTransport();
+  const attempt2 = createMockTransport();
+  const transports = [attempt1, attempt2];
+  const transportFactory = vi.fn(() => {
+    const next = transports.shift();
+    if (!next) throw new Error("unexpected extra transport attempt");
+    return next.transport;
+  });
+  const states: string[] = [];
+  const client = new DaemonClient({
+    url: "ws://192.168.1.50:6767/ws",
+    clientId: "desktop-fallback",
+    password: "user-password",
+    localCredential: async () => "rejected-local-token",
+    reconnect: { enabled: false },
+    transportFactory,
+  });
+  clients.push(client);
+  client.subscribeConnectionStatus((state) => states.push(state.status));
+
+  const connected = client.connect();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(1));
+  attempt1.triggerOpen({ preserveSent: true, skipServerInfo: true });
+  expect(JSON.parse(assertStr(attempt1.sent[0]))).toMatchObject({
+    type: "hello",
+    auth: { kind: "localCredential", token: "rejected-local-token" },
+  });
+
+  // Server rejects localCredential on non-loopback transport.
+  attempt1.triggerMessage(
+    JSON.stringify({
+      type: "hello.rejected",
+      reason: "incorrect_password",
+      accepts: ["password"],
+    }),
+  );
+  attempt1.triggerClose({ code: 4401, reason: "Incorrect password" });
+
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(2));
+  expect(transportFactory).toHaveBeenNthCalledWith(2, {
+    url: "ws://192.168.1.50:6767/ws",
+    headers: { Authorization: "Bearer user-password" },
+    protocols: ["paseo.bearer.user-password"],
+  });
+  attempt2.triggerOpen({ preserveSent: true });
+  await connected;
+
+  expect(JSON.parse(assertStr(attempt2.sent[0]))).toMatchObject({
+    type: "hello",
+    auth: { kind: "password", password: "user-password" },
+  });
+  expect(states).not.toContain("disconnected");
+  expect(client.helloRejection).toBeNull();
+});
+
+test("falls back to password when localCredential is rejected with legacy 4401 close", async () => {
+  const attempt1 = createMockTransport();
+  const attempt2 = createMockTransport();
+  const transports = [attempt1, attempt2];
+  const transportFactory = vi.fn(() => {
+    const next = transports.shift();
+    if (!next) throw new Error("unexpected extra transport attempt");
+    return next.transport;
+  });
+  const client = new DaemonClient({
+    url: "ws://192.168.1.50:6767/ws",
+    clientId: "legacy-fallback",
+    password: "user-password",
+    localCredential: () => "rejected-local-token",
+    reconnect: { enabled: false },
+    transportFactory,
+  });
+  clients.push(client);
+
+  const connected = client.connect();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(1));
+  attempt1.triggerOpen({ preserveSent: true, skipServerInfo: true });
+  attempt1.triggerClose({ code: 4401, reason: "Incorrect password" });
+
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(2));
+  attempt2.triggerOpen({ preserveSent: true });
+  await connected;
+
+  expect(JSON.parse(assertStr(attempt2.sent[0]))).toMatchObject({
+    type: "hello",
+    auth: { kind: "password", password: "user-password" },
+  });
+});
+
+test("stops after password fallback is rejected without looping", async () => {
+  const attempt1 = createMockTransport();
+  const attempt2 = createMockTransport();
+  const transports = [attempt1, attempt2];
+  const transportFactory = vi.fn(() => {
+    const next = transports.shift();
+    if (!next) throw new Error("unexpected extra transport attempt");
+    return next.transport;
+  });
+  const client = new DaemonClient({
+    url: "ws://192.168.1.50:6767/ws",
+    clientId: "wrong-password-after-fallback",
+    password: "wrong-password",
+    localCredential: async () => "rejected-local-token",
+    reconnect: { enabled: true, baseDelayMs: 5, maxDelayMs: 5 },
+    transportFactory,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(1));
+  attempt1.triggerOpen({ preserveSent: true, skipServerInfo: true });
+  attempt1.triggerMessage(
+    JSON.stringify({
+      type: "hello.rejected",
+      reason: "incorrect_password",
+      accepts: ["password"],
+    }),
+  );
+  attempt1.triggerClose({ code: 4401, reason: "Incorrect password" });
+
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(2));
+  attempt2.triggerOpen({ preserveSent: true, skipServerInfo: true });
+  attempt2.triggerMessage(
+    JSON.stringify({
+      type: "hello.rejected",
+      reason: "incorrect_password",
+      accepts: ["password"],
+    }),
+  );
+  attempt2.triggerClose({ code: 4401, reason: "Incorrect password" });
+
+  await expect(connectPromise).rejects.toThrow("Incorrect password");
+  expect(transportFactory).toHaveBeenCalledTimes(2);
+  expect(client.helloRejection).toEqual({ reason: "incorrect_password", accepts: ["password"] });
+});
+
+test("remembers rejected localCredential token across reconnects", async () => {
+  const attempt1 = createMockTransport();
+  const attempt2 = createMockTransport();
+  const attempt3 = createMockTransport();
+  const transports = [attempt1, attempt2, attempt3];
+  const transportFactory = vi.fn(() => {
+    const next = transports.shift();
+    if (!next) throw new Error("unexpected extra transport attempt");
+    return next.transport;
+  });
+  const client = new DaemonClient({
+    url: "ws://192.168.1.50:6767/ws",
+    clientId: "reconnect-fallback",
+    password: "user-password",
+    localCredential: async () => "rejected-local-token",
+    reconnect: { enabled: true, baseDelayMs: 5, maxDelayMs: 5 },
+    transportFactory,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(1));
+  attempt1.triggerOpen({ preserveSent: true, skipServerInfo: true });
+  attempt1.triggerMessage(
+    JSON.stringify({
+      type: "hello.rejected",
+      reason: "incorrect_password",
+      accepts: ["password"],
+    }),
+  );
+  attempt1.triggerClose({ code: 4401, reason: "Incorrect password" });
+
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(2));
+  attempt2.triggerOpen({ preserveSent: true });
+  await connectPromise;
+
+  // Transient disconnect should reconnect directly with password, skipping the rejected token.
+  attempt2.triggerClose({ code: 1006, reason: "Abnormal closure" });
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalledTimes(3));
+  attempt3.triggerOpen({ preserveSent: true });
+  await vi.waitFor(() => expect(client.isConnected).toBe(true));
+  expect(JSON.parse(assertStr(attempt3.sent[0]))).toMatchObject({
+    type: "hello",
+    auth: { kind: "password", password: "user-password" },
+  });
+});
+
 test("advertises client capabilities in hello", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();
@@ -1158,7 +1523,9 @@ test("advertises client capabilities in hello", async () => {
       plugin_binary_payloads: true,
       workspace_setup_blocked: true,
       workspace_setup_observation: true,
+      workspace_waiting_status: true,
       hello_rejection: true,
+      evolvable_hello_rejection: true,
       background_agents: true,
       browser_host: {
         supportedCommands: ["list_tabs"],
@@ -2178,6 +2545,41 @@ test("honors explicit getDaemonStatus timeout below the session RPC default", as
   );
 });
 
+test("forwards forceRefresh in getDaemonStatus", async () => {
+  useHeartbeatClock();
+  const logger = createMockLogger();
+  const mock = createMockTransport();
+
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger,
+    client: { type: "cli" },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { daemonStatusRpc: true } });
+  await connectPromise;
+
+  const pending = client.getDaemonStatus({
+    requestId: "req-daemon-status-force",
+    forceRefresh: true,
+    includeProviders: true,
+  });
+
+  expect(parseSentFrame(mock.sent[0])).toEqual({
+    type: "daemon.get_status.request",
+    requestId: "req-daemon-status-force",
+    forceRefresh: true,
+    includeProviders: true,
+  });
+
+  await client.close();
+  await expect(pending).rejects.toThrow("Daemon client closed");
+});
+
 test("honors explicit getDaemonPairingOffer timeout below the session RPC default", async () => {
   useHeartbeatClock();
   const logger = createMockLogger();
@@ -2705,6 +3107,70 @@ test("rejects a pending plugin reload when the connection closes", async () => {
   const reconnecting = client.connect();
   mock.triggerOpen();
   await reconnecting;
+  expect(mock.sent).toEqual([]);
+});
+
+test("toggles plugin required state when host advertises pluginRequired", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { pluginRequired: true } });
+  await connectPromise;
+
+  const pending = client.setPluginRequired("example", true);
+  const request = parseSentFrame(mock.sent[0]);
+  expect(request).toEqual({
+    type: "plugin.set_required.request",
+    requestId: expect.any(String),
+    pluginId: "example",
+    required: true,
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "plugin.set_required.response",
+      payload: {
+        requestId: request.requestId,
+        plugin: {
+          id: "example",
+          path: "/plugins/example",
+          enabled: true,
+          required: true,
+          status: "running",
+        },
+      },
+    }),
+  );
+
+  await expect(pending).resolves.toMatchObject({ id: "example", required: true });
+});
+
+test("rejects setPluginRequired when host predates pluginRequired", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { pluginManagement: true } });
+  await connectPromise;
+
+  await expect(client.setPluginRequired("example", true)).rejects.toThrow(
+    "Update the host to configure required plugins.",
+  );
   expect(mock.sent).toEqual([]);
 });
 
@@ -4739,6 +5205,33 @@ test("rejects an internal create before sending when the host predates internal 
   expect(mock.sent).toHaveLength(0);
 });
 
+test.each([
+  ["refusing unmatched requests", { preapproved: [], unmatched: "deny" as const }],
+  ["a native tool approval", { preapproved: [{ kind: "tool" as const, name: "Bash" }] }],
+])("a host that cannot evaluate tool policies is not sent %s", async (_label, toolPolicy) => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: {} });
+  await connectPromise;
+
+  const update = "Update the host to use this tool policy.";
+  await expect(
+    client.createAgent({ config: { provider: "codex", cwd: "/tmp/project", toolPolicy } }),
+  ).rejects.toThrow(update);
+  await expect(
+    client.resumeAgent({ provider: "codex", sessionId: "session-1" }, { toolPolicy }),
+  ).rejects.toThrow(update);
+  expect(mock.sent).toHaveLength(0);
+});
+
 test("metadata needs a host that advertises entityMetadata and sends nothing to one that does not", async () => {
   const mock = createMockTransport();
   const client = new DaemonClient({
@@ -5038,6 +5531,75 @@ test("sends project.add.request without creating a workspace", async () => {
     },
     error: null,
   });
+});
+
+test("WebSocket transport throws DAEMON_CONNECTION_LOST when closing or draining during addProject", async () => {
+  const logger = createMockLogger();
+  let wsOpen: (() => void) | null = null;
+  let wsMessage: ((event: { data: string }) => void) | null = null;
+  const fakeWs = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: () => undefined,
+    close: () => {
+      fakeWs.readyState = 3;
+    },
+    addEventListener: (event: string, listener: (ev?: unknown) => void) => {
+      if (event === "open") wsOpen = () => listener();
+      if (event === "message") wsMessage = listener as (ev: { data: string }) => void;
+    },
+    removeEventListener: () => undefined,
+  };
+
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger,
+    reconnect: { enabled: false },
+    webSocketFactory: () => fakeWs,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  wsOpen?.();
+  wsMessage?.({
+    data: wrapSessionMessage({
+      type: "status",
+      payload: {
+        status: "server_info",
+        serverId: "srv_ws_close_test",
+        hostname: null,
+        version: null,
+        features: { projectAdd: true, stableProjectIdentity: true },
+      },
+    }),
+  });
+  await connectPromise;
+
+  fakeWs.readyState = 2;
+  let syncFailure: unknown;
+  try {
+    await client.addProject("/tmp/project-closing", "req-add-closing");
+  } catch (error) {
+    syncFailure = error;
+  }
+  expect(syncFailure).toBeInstanceOf(DaemonConnectionError);
+  expect((syncFailure as DaemonConnectionError).code).toBe("DAEMON_CONNECTION_LOST");
+  expect((syncFailure as DaemonConnectionError).message).toBe("WebSocket not open (readyState=2)");
+
+  fakeWs.readyState = 1;
+  fakeWs.bufferedAmount = 2 * 1024 * 1024;
+  const drainPromise = client.addProject("/tmp/project-draining", "req-add-draining");
+  fakeWs.readyState = 3;
+  let drainFailure: unknown;
+  try {
+    await drainPromise;
+  } catch (error) {
+    drainFailure = error;
+  }
+  expect(drainFailure).toBeInstanceOf(DaemonConnectionError);
+  expect((drainFailure as DaemonConnectionError).code).toBe("DAEMON_CONNECTION_LOST");
+  expect((drainFailure as DaemonConnectionError).message).toBe("WebSocket closed while draining");
 });
 
 test("marks a workspace unread through the dotted RPC", async () => {
@@ -10625,7 +11187,146 @@ test("malformed chunk metadata still closes the client transport", async () => {
   mock.triggerOpen({ features: { binaryChunkingV1: true } });
   await connecting;
   mock.triggerMessage(new Uint8Array([0x31, 2, 0, 3, 65]));
-  expect(closed).toHaveBeenCalledWith(4003, "Invalid chunked transport");
+  expect(closed).toHaveBeenCalledWith(4003, "Invalid frame transport");
+});
+
+test("advertises host-supplied frameCodecs in hello and omits frame_codecs on explicit opt-out", async () => {
+  const { createNodeDeflateRawCodec } = await import("@getpaseo/protocol/node-frame-codec");
+  const mockWithCodec = createMockTransport();
+  const clientWithCodec = new DaemonClient({
+    url: "ws://test",
+    clientId: "codec-advertised",
+    frameCodecs: [createNodeDeflateRawCodec()],
+    transportFactory: () => mockWithCodec.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(clientWithCodec);
+  const c1 = clientWithCodec.connect();
+  mockWithCodec.triggerOpen({
+    preserveSent: true,
+    features: { binaryChunkingV1: true, frameCodecs: ["deflate-raw"] },
+  });
+  await c1;
+  const hello1 = JSON.parse(assertStr(mockWithCodec.sent[0]));
+  expect(hello1.capabilities.frame_codecs).toEqual(["deflate-raw"]);
+
+  const mockOptOut = createMockTransport();
+  const clientOptOut = new DaemonClient({
+    url: "ws://test",
+    clientId: "codec-opt-out",
+    frameCodecs: [createNodeDeflateRawCodec()],
+    capabilities: { frame_codecs: false },
+    transportFactory: () => mockOptOut.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(clientOptOut);
+  const c2 = clientOptOut.connect();
+  mockOptOut.triggerOpen({
+    preserveSent: true,
+    features: { binaryChunkingV1: true, frameCodecs: ["deflate-raw"] },
+  });
+  await c2;
+  const hello2 = JSON.parse(assertStr(mockOptOut.sent[0]));
+  expect(hello2.capabilities).not.toHaveProperty("frame_codecs");
+
+  // Explicit empty array override must keep client and server in agreement (no compression negotiated)
+  const mockEmptyOverride = createMockTransport();
+  const clientEmptyOverride = new DaemonClient({
+    url: "ws://test",
+    clientId: "codec-empty-override",
+    frameCodecs: [createNodeDeflateRawCodec()],
+    capabilities: { frame_codecs: [] },
+    transportFactory: () => mockEmptyOverride.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(clientEmptyOverride);
+  const c3 = clientEmptyOverride.connect();
+  mockEmptyOverride.triggerOpen({
+    preserveSent: true,
+    features: { binaryChunkingV1: true, frameCodecs: ["deflate-raw"] },
+  });
+  await c3;
+  const hello3 = JSON.parse(assertStr(mockEmptyOverride.sent[0]));
+  expect(hello3.capabilities.frame_codecs).toEqual([]);
+  mockEmptyOverride.sent.length = 0;
+  await clientEmptyOverride.sendHostFrame("route-1", "a".repeat(4096));
+  expect(mockEmptyOverride.sent).toHaveLength(1);
+  // Must stay uncompressed (not wrapped in 0x31 ENCODED) because frame_codecs was overridden to []
+  const sentFrame = mockEmptyOverride.sent[0];
+  expect(
+    sentFrame instanceof Uint8Array && sentFrame[0] === 0x31 && (sentFrame[3]! & 0x04) !== 0,
+  ).toBe(false);
+});
+
+test("a local transport advertises no frame codecs unless the caller lists them explicitly", async () => {
+  const { createNodeDeflateRawCodec } = await import("@getpaseo/protocol/node-frame-codec");
+  const codec = createNodeDeflateRawCodec();
+  const connectLocal = async (capabilities?: Record<string, unknown>) => {
+    const mock = createMockTransport();
+    mock.transport.local = true;
+    const client = new DaemonClient({
+      url: "ws://127.0.0.1:6767/ws",
+      clientId: "codec-local",
+      frameCodecs: [codec],
+      ...(capabilities ? { capabilities } : {}),
+      transportFactory: () => mock.transport,
+      reconnect: { enabled: false },
+    });
+    clients.push(client);
+    const connecting = client.connect();
+    mock.triggerOpen({
+      preserveSent: true,
+      features: { binaryChunkingV1: true, frameCodecs: ["deflate-raw"] },
+    });
+    await connecting;
+    const hello = JSON.parse(assertStr(mock.sent[0]));
+    mock.sent.length = 0;
+    await client.sendHostFrame("route-1", "a".repeat(4096));
+    const sent = mock.sent[0];
+    return {
+      client,
+      advertised: hello.capabilities.frame_codecs,
+      compressed: sent instanceof Uint8Array && sent[0] === 0x31 && (sent[3]! & 0x04) !== 0,
+    };
+  };
+
+  const local = await connectLocal();
+  expect(local.advertised).toBeUndefined();
+  expect(local.compressed).toBe(false);
+  // Routed hosts reached through this client still get the installed codecs.
+  expect(local.client.getFrameCodecs()).toEqual([codec]);
+
+  const explicit = await connectLocal({ frame_codecs: ["deflate-raw"] });
+  expect(explicit.advertised).toEqual(["deflate-raw"]);
+  expect(explicit.compressed).toBe(true);
+});
+
+test("async codec protocol error closes the client transport with 4003", async () => {
+  const mock = createMockTransport();
+  const closed = vi.fn();
+  mock.transport.close = closed;
+  const failingAsyncCodec = {
+    id: "deflate-raw",
+    encode: async (input: Uint8Array) => input,
+    decode: async () => {
+      throw new Error("corrupt async payload");
+    },
+  };
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "async-codec-error",
+    frameCodecs: [failingAsyncCodec],
+    transportFactory: () => mock.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({
+    features: { binaryChunkingV1: true, frameCodecs: ["deflate-raw"] },
+  });
+  await connecting;
+  mock.triggerMessage(new Uint8Array([0x31, 1, 0, 0x07, 1, 2, 3]));
+  await expect.poll(() => closed.mock.calls[0]).toEqual([4003, "Invalid frame transport"]);
 });
 
 test.each([FileTransferOpcode.FileBegin, FileTransferOpcode.FileChunk, FileTransferOpcode.FileEnd])(
@@ -11628,6 +12329,27 @@ describe("agent queue RPCs and observation", () => {
       }),
     );
     await expect(promoteOk).resolves.toEqual({ promoted: true });
+
+    const promoteWithDispatched = client.promoteAgentQueueItem("agent-a", "msg-2", "steer");
+    const promoteReqDispatched = parseSentFrame(transport.sent.at(-1));
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "agent.queue.promote.response",
+        payload: {
+          requestId: promoteReqDispatched.requestId,
+          agentId: "agent-a",
+          messageId: "msg-2",
+          promoted: true,
+          dispatchedIds: ["msg-1", "msg-2"],
+          reason: null,
+          error: null,
+        },
+      }),
+    );
+    await expect(promoteWithDispatched).resolves.toEqual({
+      promoted: true,
+      dispatchedIds: ["msg-1", "msg-2"],
+    });
 
     const promoteMiss = client.promoteAgentQueueItem("agent-a", "msg-9", "steer");
     const promoteReq2 = parseSentFrame(transport.sent.at(-1));
