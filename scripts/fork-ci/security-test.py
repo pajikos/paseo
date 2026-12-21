@@ -44,6 +44,22 @@ class SecurityTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scanner.public_packages(bad)
 
+    def test_lock_accepts_only_the_reviewed_external_development_tarball(self):
+        lock = fixture()
+        tarball = scanner.EXTERNAL_TARBALLS["zod-aot"]
+        lock["packages"]["packages/cli"]["devDependencies"] = {"zod-aot": tarball["resolved"]}
+        lock["packages"]["node_modules/zod-aot"] = {"version": tarball["version"], "dev": True,
+            "resolved": tarball["resolved"], "integrity": tarball["integrity"]}
+        self.assertEqual(scanner.public_packages(lock), [("actual", "1.2.3")])
+        for field, value in [("dev", False), ("version", "0.21.10"),
+                             ("integrity", "sha512-" + base64.b64encode(bytes(64)).decode()),
+                             ("resolved", tarball["resolved"].replace("getpaseo", "someone"))]:
+            with self.subTest(field=field):
+                bad = copy.deepcopy(lock)
+                bad["packages"]["node_modules/zod-aot"][field] = value
+                with self.assertRaises(ValueError):
+                    scanner.public_packages(bad)
+
     def test_lock_names_a_workspace_after_its_directory_when_npm_omits_the_name(self):
         lock = fixture()
         lock["packages"][""]["workspaces"].append("packages/markdown")

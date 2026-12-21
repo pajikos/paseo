@@ -29,12 +29,29 @@ WAIVERS = (
 )
 
 
+# A development dependency that upstream takes from outside the npm registry, allowed only at this
+# URL and SHA-512. OSV and npm audit cannot see it; it was reviewed by hand instead.
+EXTERNAL_TARBALLS = {
+    "zod-aot": {
+        "version": "0.21.9",
+        "resolved": "https://github.com/getpaseo/zod-aot/releases/download/v0.21.9-paseo.1/"
+                    "zod-aot-0.21.9-paseo.1.tgz",
+        "integrity": "sha512-+Ohrpy4hVcBJZEt3nYX9s7weJxbPPh+KQ/9u0up3uRPU0sabr2vTNvhliVP+Mt1NFf4s7tWzTq2IsC"
+                     "CSIFByvg==",
+        "reason": "Paseo's build of zod-aot 0.21.9 with its pending upstream changes (wakita181009/zod-aot"
+                  "#330 and #332); @getpaseo/protocol uses it only to generate validators at build time.",
+    },
+}
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
 
 
 def check_spec(value):
+    if any(value == tarball["resolved"] for tarball in EXTERNAL_TARBALLS.values()):
+        return
     require(re.fullmatch(rf"(?:npm:{NAME}@)?{SPEC}", value), "unsupported dependency specifier")
 
 
@@ -89,6 +106,11 @@ def public_packages(lock):
             continue
         name, version = item.get("name", components[-1]), item["version"]
         require(re.fullmatch(NAME, name) and re.fullmatch(VERSION, version), "invalid npm identity")
+        external = EXTERNAL_TARBALLS.get(name)
+        if external and item["resolved"] == external["resolved"]:
+            require(item.get("dev") is True and all(item[k] == external[k] for k in ("version", "integrity")),
+                    "external tarball differs from its reviewed version")
+            continue
         filename = name.rsplit("/", 1)[-1] + "-" + version + ".tgz"
         require(item["resolved"] == f"https://registry.npmjs.org/{name}/-/{filename}",
                 "package URL does not match its public npm identity")
