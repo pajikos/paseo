@@ -57,14 +57,6 @@ describe("pull request timeline message schemas", () => {
     });
   });
 
-  test("materializes a missing timeline payload for clients", () => {
-    const response = PullRequestTimelineResponseSchema.parse({
-      type: "pull_request_timeline_response",
-    });
-    expect(response.payload.requestId).toBe("");
-    expect(response.payload.items).toEqual([]);
-  });
-
   test("defaults optional response payload and malformed timeline item fields", () => {
     const parsed = PullRequestTimelineResponseSchema.parse({
       type: "pull_request_timeline_response",
@@ -97,6 +89,25 @@ describe("pull request timeline message schemas", () => {
             reviewState: "commented",
           },
         ],
+        truncated: false,
+        error: null,
+        requestId: "",
+        githubFeaturesEnabled: true,
+      },
+    });
+  });
+
+  test("fills the whole default payload when a response has none", () => {
+    const parsed = PullRequestTimelineResponseSchema.parse({
+      type: "pull_request_timeline_response",
+    });
+
+    expect(parsed).toEqual({
+      type: "pull_request_timeline_response",
+      payload: {
+        cwd: "",
+        prNumber: null,
+        items: [],
         truncated: false,
         error: null,
         requestId: "",
