@@ -12,7 +12,7 @@ image=node@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78c
 fork=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$upstream" "$fork"
 lock_digest=$(git show "$fork:package-lock.json" | sha256sum | cut -d' ' -f1)
-[[ $lock_digest == d1216e5b5c415325304e5693b434e0ff4178e18d8827809292ba027047eff32a ]]
+[[ $lock_digest == bb8f858a98673ff28d0265a3ff8fbc74a8cd2fe71b1989a1fb6345f3431fc5f0 ]]
 
 output=$(realpath -m -- "$1")
 scratch=$(mktemp -d)
