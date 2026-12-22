@@ -1,6 +1,6 @@
 {
   "name": "paseo",
-  "version": "0.22.2",
+  "version": "0.22.3",
   "private": true,
   "description": "Paseo: voice-controlled development environment for local AI coding agents",
   "keywords": [
@@ -167,6 +167,7 @@
     "expo-router": "57.0.28",
     "lightningcss": "1.30.1",
     "pkijs": "3.4.2",
+    "plist": "5.0.1",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "react-native": "0.86.3",

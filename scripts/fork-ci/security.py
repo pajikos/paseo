@@ -26,6 +26,10 @@ WAIVERS = (
      "reason": "No tar 7 release fixes these advisories and tar 8 has a new API. electron-builder, "
                "node-gyp, eas-cli and @mapbox/node-pre-gyp still require tar 7; the fork build "
                "unpacks no untrusted archive with them."},
+    {"package": "parse5", "versions": r"7\.[0-9]+\.[0-9]+", "until": "2027-01-15",
+     "reason": "No parse5 7 release fixes GHSA-wp8c-jm64-5g84. jsdom 20, which jest-environment-jsdom "
+               "29 requires for the app's tests, still needs parse5 7; the daemon and the renderer "
+               "use parse5 8.1.1."},
 )
 
 
