@@ -7,12 +7,12 @@ if [[ $# != 1 || $(uname -sm) != 'Linux aarch64' ]]; then
   exit 2
 fi
 
-upstream=9e2f43e3f0a61fbfe9745934d6b805b0875ccd9b
+upstream=065d94f59e1d684b2290a5cd95860081164ada4e
 image=node@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb
 fork=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$upstream" "$fork"
 lock_digest=$(git show "$fork:package-lock.json" | sha256sum | cut -d' ' -f1)
-[[ $lock_digest == 0db9a75f5a49ae05e6ba5c295266bd106f85093278a0180294df004cbf12d6ee ]]
+[[ $lock_digest == d1216e5b5c415325304e5693b434e0ff4178e18d8827809292ba027047eff32a ]]
 
 output=$(realpath -m -- "$1")
 scratch=$(mktemp -d)
@@ -55,7 +55,7 @@ mv -- "$scratch/$archive" "$output/$archive"
 (cd "$output" && sha256sum "$archive" > SHA256SUMS && sha256sum -c SHA256SUMS)
 cat > "$output/provenance.json" <<EOF
 {
-  "upstreamTag": "v0.22.2",
+  "upstreamTag": "v0.22.3",
   "upstreamCommit": "$upstream",
   "forkCommit": "$fork",
   "buildImage": "$image",
